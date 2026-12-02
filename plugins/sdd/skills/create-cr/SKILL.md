@@ -69,7 +69,7 @@ CR 是一次带来 REQ 变化的工作单元: spec 与三次 review 都挂在它
    `scripts/crew-models.py tools --default` 至少列出一个工具. 两个都满足才问. 先跑 agent-crew skill 目录下的 `scripts/crew-models.py catalog`
    (现查每个工具此刻能跑的模型与思考等级), 再一次问完:
 
-   > 这个 CR 的三次 review 可以按车道派给 <tools --default 列出的工具> 并行审 (每阶段 1-5 个窗口, 看车道适用几条),
+   > 这个 CR 的三次 review 可以按车道派给 <tools --default 列出的工具> 并行审 (每阶段 1-6 个窗口, 看车道适用几条),
    > 也可以我自己串行审. 并行的话阵容用哪些? 推荐: `codex:<model>:<effort>`, `pi:<model>:<effort>`, ...
    > (或 "各用工具缺省")
 
