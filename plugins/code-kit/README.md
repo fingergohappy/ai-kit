@@ -13,7 +13,6 @@
 | `fix-review-all` | 并行修复审查报告中所有待处理问题 |
 | `nvim-lsp-init` | 分析项目技术栈，生成 Neovim LSP 环境初始化脚本 |
 | `nvim-hints` | 在运行中的 Neovim 里标注代码链路：qflist 按执行顺序列步骤 + virtual text 行内说明 |
-| `image-gallery` | 给用户看图：在 0.0.0.0 起 HTTP 画廊，左右切换、一键复制图片名，不暴露本机路径 |
 
 ### 生成物（项目 `.claude/skills/`）
 

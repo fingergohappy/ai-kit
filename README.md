@@ -104,7 +104,6 @@ Code review and evaluation utilities for single-agent workflows.
 | `code-kit:fix-review` | Fix a specific issue from a review report and update its status |
 | `code-kit:fix-review-all` | Batch-fix all pending issues from a review report in parallel |
 | `code-kit:nvim-lsp-init` | Generate Neovim LSP environment setup scripts for the project |
-| `code-kit:image-gallery` | Show images to the user via an HTTP gallery on 0.0.0.0 (left/right switching, copy file name, no local paths) |
 
 ### learning
 
