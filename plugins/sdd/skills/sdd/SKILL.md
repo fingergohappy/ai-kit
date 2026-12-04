@@ -64,6 +64,9 @@ spec §4 表里填没填提交 hash), 不是 agent 自述. 所以换个会话接
   从生产读回来的值也一样. 兼作标识的 key (如 Fireblocks API user 的 UUID) 也算密钥.
   提交前 `sdd.py secret-scan --staged` 拿这些真值逐字比对 (docs/sdd 是独立仓库时 `init` 装成
   pre-commit hook); 上线做完也别删 `_secret/` 里的文件, 它们是比对来源.
+- **多人共用 sdd 仓库走团队模式** (`docs/sdd/sdd.json`): 编号带名字 (`CR-bob-001`, `AC-bob-3`), 新增条目号用
+  `sdd.py next-item` 取; 变更表写好后 `pin`, 落实前 `check --strict`; 成员的上线文件进 `release-inbox/`,
+  上线负责人 `release-import` 并入本机. 见 conventions "团队模式".
 - **跨文档引用不写工作目录的路径**. 引用 review 写 `CR-NNN D-2` -- `work/` 提炼后整个删掉, 路径会失效.
 - **review 是软闸门**. 下一阶段发现上一阶段 review 缺失或未 fixed 时, 停下来说明; 只有
   用户明确说 "跳过" 才继续.

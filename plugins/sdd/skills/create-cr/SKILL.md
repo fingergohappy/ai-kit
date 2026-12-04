@@ -58,6 +58,9 @@ CR 是一次带来 REQ 变化的工作单元: spec 与三次 review 都挂在它
      中间态 / 在途与已上线行为).
    - 替代方案: 考虑过没采纳的, 带原因.
    - 落实一节留给 `/implement-cr`, 只填 spec 路径.
+   - **团队模式** (`docs/sdd/sdd.json`, 见 conventions "团队模式"): 新增条目号用 `sdd.py next-item <REQ> <种类>`
+     取, 不手数最大号; 变更表与 `affects` 写好后跑 `sdd.py pin CR-x` 记条目原文指纹, 它列出挂了同样条目的
+     在途 CR 时, 把这件事告诉用户 (谁的哪个 CR, 哪几条), 先对齐再往下.
    - 摘要一句话 (进 INDEX).
 
 6b. **新增形态按模板写** (`../sdd/assets/templates/cr-new.md`):

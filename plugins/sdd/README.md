@@ -36,6 +36,14 @@ pi 或不走插件系统的工具: 用软链接装进项目:
 
 首次使用: `python3 skills/sdd/scripts/sdd.py init --root /path/to/project/docs/sdd` (只建目录与 INDEX).
 
+## 团队模式
+
+多人共用一个 sdd 仓库时, 在 `docs/sdd/sdd.json` 写 `{"mode": "team", "authors": [...], "release_owner": "...", "since": "YYYY-MM-DD"}`,
+每人 `git config --global sdd.author <名字>`. 编号带名字 (`CR-alice-001`, `AC-bob-3`) 互不相撞; CR 头部记受影响条目的原文指纹,
+别人先改了同一条会被 `status` / `validate` 报出、落实前拦下; 成员的上线文件进入库的 `release-inbox/`, 上线负责人并入本机的
+`release/`. 没有这个文件就是个人模式, 行为不变. 详见 `skills/sdd/references/conventions.md` "团队模式", 演示脚本
+`docs/design/sdd-team-demo.sh` (仓库根).
+
 ## 文档头部
 
 状态写在 YAML frontmatter 里 (不是正文表格), 任何工具都能读:

@@ -71,7 +71,9 @@ docs/sdd/release/runbook/<环境>/<批次>/
 不执行任何写操作. 可以对环境做**只读**核查 (SELECT, `kubectl get`, 读配置, 调只读接口) 来判 "已做 / 未做".
 
 1. **建骨架**: `sdd.py new-runbook <环境> <批次>` (已有的 runbook.md / log.md 不动), 它顺带列出
-   `release/<批次>/` 下的上线文件.
+   `release/<批次>/` 下的上线文件. 团队模式下这一批在收件箱 (`release-inbox/`) 里还有没并完的成员上线文件,
+   它会拒绝并列出来: 逐个 `sdd.py release-import <CR>` 并完 (对方后改的部分按差异合进本机那份, 再 `--merged`)
+   再建; 不要用 `--ignore-inbox` 绕, 除非用户确认那份不上这一批.
 2. **核批次**: `sdd.py validate` 里有关 release 批次的警告 (文件不在 `release/<批次>/` 下, CR 没填
    `release:`) 先告诉用户 -- 落在批次目录外的上线文件会被这一步漏掉.
 3. **读全部上线文件** (从磁盘逐份读, 不凭记忆): `CR-*.md` 与没有 CR 的工单文件 (`IB-*.md` 之类) 的

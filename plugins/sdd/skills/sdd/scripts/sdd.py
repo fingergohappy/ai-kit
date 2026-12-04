@@ -29,6 +29,14 @@
                           `release:`, 或文件不在 release/<批次>/ 下 (含旧的顶层位置), 报警告
   index                   重新生成 INDEX.md
   lessons [--init] [--next-id]   错题本 docs/sdd/lessons.md: 摘要 / 建文件 / 下一个 L 编号
+  团队模式 (docs/sdd/sdd.json 里 mode=team; 名字取 git config sdd.author):
+  whoami                  当前模式、我的名字、名册、上线负责人
+  next-item <REQ> FR|BR|AC|OQ [--count N]   REQ 里下一个可用条目号 (团队模式带名字: AC-bob-4)
+  pin <CR>                把 CR 挂的条目当前原文的指纹写进 CR 头部 baseline, 并列出挂同样条目的在途 CR
+  check <CR> [--strict]   重算指纹与 baseline 比; 立 CR 之后被改过的条目逐条报出并指出是谁改的
+  overlaps <CR>           还没 fixed、挂了同样条目的其它 CR (本机 + 远端分支)
+  release-inbox [批次] [--clean 批次]   成员提交的上线文件 (release-inbox/) 的并入状态 / 清理
+  release-import <CR> [--merged]        上线负责人把收件箱里这个 CR 的文件并入本机 release/<批次>/
   prune <CR-NNN> [--dry-run] [--keep draft|spec|reviews]
                           删除 CR 工作目录里的草稿 spec.md *.sql reviews/ (--keep 逐项保留);
                           上线产物在 release/ 下, 不归 prune 管
@@ -55,7 +63,14 @@ STAGES = ("docs", "spec", "impl")
 STAGE_FILE = {"docs": "01-docs.md", "spec": "02-spec.md", "impl": "03-impl.md"}
 STAGE_PREFIX = {"docs": "D", "spec": "S", "impl": "I"}
 SLUG_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
-ID_RE = re.compile(r"^(REQ|CR)-(\d{3,})-([a-z0-9-]+)\.md$")
+# 团队模式 (docs/sdd/sdd.json) 下新建的编号带作者名: CR-alice-001, AC-bob-3, L-alice-1.
+# 名字只有小写字母, 后面紧跟数字, 所以与老格式 (CR-080-<slug>) 和 slug 都能无歧义地分开.
+NAME = r"[a-z]{2,12}"
+NAME_RE = re.compile(r"^%s$" % NAME)
+ID_RE = re.compile(r"^(REQ|CR)-(?:(%s)-)?(\d{3,})-([a-z0-9-]+)\.md$" % NAME)
+DOC_ID = r"(?:%s-)?\d{3,}" % NAME          # REQ / CR 编号去掉前缀后的部分
+ITEM_NUM = r"(?:%s-)?\d+" % NAME           # 条目 / L 编号去掉前缀后的部分
+ITEM_KINDS = ("FR", "BR", "AC", "OQ")
 # 指向草稿 / 工作目录的相对链接: 草稿会并入工作目录, 工作目录提炼后整个删掉,
 # 断链是预期内的, 只警告不报错
 TRANSIENT_LINK_RE = re.compile(r"(?:^|/)(?:draft|work)/")
@@ -114,6 +129,127 @@ def need_root(args):
     if not root:
         die("找不到 docs/sdd (需含 req/ 与 cr/). 先运行 `sdd.py init`, 或用 --root 指定.")
     return root
+
+
+# ---------- 团队模式 ----------
+# docs/sdd/sdd.json 存在且 mode=team 才是团队模式; 没有这个文件一切照个人模式 (老行为).
+#   {"mode": "team", "authors": ["alice", "bob"], "release_owner": "alice", "since": "2026-12-05"}
+# 个人的名字取 `git config sdd.author`, 不从 user.name 推 (一个人常有多个提交身份).
+
+TEAM_FILE = "sdd.json"
+LOCK_DIR = ".sdd.lock"
+INBOX = "release-inbox"
+
+
+def load_team(root, need_author=False):
+    """团队配置 dict (含 author / is_owner); 个人模式返回 None.
+
+    need_author: 要分配编号的命令传 True -- 没配名字或名字不在名册就拒绝, 免得分出一个
+    别人也可能用的号.
+    """
+    path = os.path.join(root, TEAM_FILE)
+    if not os.path.isfile(path):
+        return None
+    import json
+    try:
+        cfg = json.loads(read(path))
+    except ValueError as e:
+        die("%s 不是合法 JSON: %s" % (path, e))
+    if cfg.get("mode") != "team":
+        return None
+    authors = [a for a in cfg.get("authors") or [] if isinstance(a, str)]
+    bad = [a for a in authors if not NAME_RE.match(a)]
+    if bad:
+        die("%s: authors 里的名字只能是 2-12 个小写字母: %s" % (path, ", ".join(bad)))
+    try:
+        author = subprocess.run(["git", "-C", root, "config", "--get", "sdd.author"],
+                                capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        author = ""
+    team = {"authors": authors, "release_owner": cfg.get("release_owner") or "",
+            "since": str(cfg.get("since") or ""), "author": author, "path": path}
+    team["is_owner"] = bool(author) and author == team["release_owner"]
+    if need_author:
+        if not author:
+            die("团队模式 (%s) 要先配自己的名字: git config --global sdd.author <名字>\n"
+                "  名字必须在名册里: %s" % (path, ", ".join(authors) or "(名册为空)"))
+        if author not in authors:
+            die("sdd.author=%s 不在 %s 的名册 (%s) 里. 新成员先把名字加进名册 (走 PR), 或改正手误"
+                % (author, path, ", ".join(authors) or "空"))
+    return team
+
+
+def _git_out(root, *args, timeout=10):
+    """git 输出; 失败 (不是仓库 / 没有远端 / 超时) 返回 None, 调用方当作没有."""
+    try:
+        r = subprocess.run(["git", "-C", root] + list(args), capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+_FETCHED = set()
+
+
+def remote_refs(root):
+    """所有远端分支 (别人推上来的 PR 分支都在这里). 每个进程先试一次 fetch, 离线就用上次的结果."""
+    if root not in _FETCHED:
+        _FETCHED.add(root)
+        if os.environ.get("SDD_NO_FETCH") != "1" and (_git_out(root, "remote") or "").strip():
+            _git_out(root, "fetch", "--quiet", "--all", "--prune", timeout=20)
+    out = _git_out(root, "for-each-ref", "--format=%(refname)", "refs/remotes") or ""
+    return [r for r in out.split() if not r.endswith("/HEAD")]
+
+
+def _sdd_prefix(root):
+    """docs/sdd 在所在 git 仓库里的路径前缀 ("" = 它自己就是仓库根)."""
+    out = _git_out(root, "rev-parse", "--show-prefix")
+    return (out or "").strip()
+
+
+def remote_files(root, sub):
+    """[(ref, 相对 sdd 根的路径)]: 各远端分支上 sdd/<sub>/ 下的文件."""
+    prefix = _sdd_prefix(root)
+    found = []
+    for ref in remote_refs(root):
+        out = _git_out(root, "ls-tree", "-r", "--name-only", ref, "--", prefix + sub + "/")
+        for line in (out or "").splitlines():
+            found.append((ref, line[len(prefix):] if prefix and line.startswith(prefix) else line))
+    return found
+
+
+def remote_text(root, ref, rel):
+    return _git_out(root, "show", "%s:%s%s" % (ref, _sdd_prefix(root), rel))
+
+
+class id_lock(object):
+    """分配编号的本机互斥: docs/sdd 是各 worktree 共用的软链接, 两个会话同时 new-cr 会拿到同一个号.
+    mkdir 是原子的; 超过 60 秒的锁当作上次崩溃留下的, 清掉."""
+
+    def __init__(self, root):
+        self.path = os.path.join(root, LOCK_DIR)
+
+    def __enter__(self):
+        import time
+        for _ in range(200):
+            try:
+                os.mkdir(self.path)
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - os.path.getmtime(self.path) > 60:
+                        os.rmdir(self.path)
+                        continue
+                except OSError:
+                    pass
+                time.sleep(0.05)
+        die("%s 被占用超过 10 秒 (另一个会话正在分配编号?); 确认没有别的 sdd.py 在跑后删掉它" % self.path)
+
+    def __exit__(self, *exc):
+        try:
+            os.rmdir(self.path)
+        except OSError:
+            pass
 
 
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
@@ -269,7 +405,7 @@ def h1(text):
     m = re.search(r"^#\s+(.+?)\s*$", text, re.M)
     if not m:
         return ""
-    return re.sub(r"^(?:REQ|CR)-\d+\s*[:：]\s*", "", m.group(1).strip())
+    return re.sub(r"^(?:REQ|CR)-%s\s*[:：]\s*" % ITEM_NUM, "", m.group(1).strip())
 
 
 def list_docs(root, kind):
@@ -280,14 +416,34 @@ def list_docs(root, kind):
     for fn in sorted(os.listdir(d)):
         m = ID_RE.match(fn)
         if m and m.group(1) == kind:
-            out.append({"id": "%s-%s" % (m.group(1), m.group(2)), "num": int(m.group(2)),
-                        "slug": m.group(3), "path": os.path.join(d, fn), "file": fn})
+            author = m.group(2) or ""
+            out.append({"id": "%s-%s%s" % (m.group(1), author + "-" if author else "", m.group(3)),
+                        "num": int(m.group(3)), "author": author,
+                        "slug": m.group(4), "path": os.path.join(d, fn), "file": fn})
     return out
 
 
-def next_id(root, kind):
-    nums = [d["num"] for d in list_docs(root, kind)]
-    return "%s-%03d" % (kind, (max(nums) + 1) if nums else 1)
+def id_sort_key(item_id):
+    """FR-12 / AC-bob-3 / L-alice-2 / CR-alice-001 排序用: 老格式在前按数字, 带名字的按 (名字, 数字)."""
+    parts = item_id.split("-")
+    num = int(parts[-1]) if parts[-1].isdigit() else 0
+    author = parts[1] if len(parts) > 2 else ""
+    return (author, num)
+
+
+def next_id(root, kind, team=None):
+    """下一个可用编号. 个人模式: 本机最大号 + 1. 团队模式: 本人序列 (本机 + 远端分支) 最大号 + 1."""
+    if not team:
+        nums = [d["num"] for d in list_docs(root, kind) if not d["author"]]
+        return "%s-%03d" % (kind, (max(nums) + 1) if nums else 1)
+    me = team["author"]
+    nums = [d["num"] for d in list_docs(root, kind) if d["author"] == me]
+    sub = "req" if kind == "REQ" else "cr"
+    for _, rel in remote_files(root, sub):
+        m = ID_RE.match(os.path.basename(rel))
+        if m and m.group(1) == kind and m.group(2) == me:
+            nums.append(int(m.group(3)))
+    return "%s-%s-%03d" % (kind, me, (max(nums) + 1) if nums else 1)
 
 
 def cr_dir(root, cr_id):
@@ -320,12 +476,12 @@ def fill(template_name, mapping):
 
 # ---------- 解析 REQ / CR / review / spec ----------
 
-FR_RE = re.compile(r"\*\*(FR-\d+)\*\*")
-BR_RE = re.compile(r"\b(BR-\d+)\b")
-AC_RE = re.compile(r"\*\*(AC-\d+)\*\*\s*\(([^)]*)\)")
-ITEM_REF_RE = re.compile(r"\b((?:FR|BR|AC)-\d+)\b")
-REQ_REF_RE = re.compile(r"\b(REQ-\d{3,})\b")
-CR_REF_RE = re.compile(r"\b(CR-\d{3,})\b")
+FR_RE = re.compile(r"\*\*(FR-%s)\*\*" % ITEM_NUM)
+BR_RE = re.compile(r"\b(BR-%s)\b" % ITEM_NUM)
+AC_RE = re.compile(r"\*\*(AC-%s)\*\*\s*\(([^)]*)\)" % ITEM_NUM)
+ITEM_REF_RE = re.compile(r"\b((?:FR|BR|AC)-%s)\b" % ITEM_NUM)
+REQ_REF_RE = re.compile(r"\b(REQ-%s)\b" % DOC_ID)
+CR_REF_RE = re.compile(r"\b(CR-%s)\b" % DOC_ID)
 
 
 def parse_req(path):
@@ -337,26 +493,30 @@ def parse_req(path):
         acs[ac] = set(ITEM_REF_RE.findall(src))
     log = t[t.rfind("## 变更记录"):] if "## 变更记录" in t else ""
     m, legacy = doc_meta(t, path)
-    return {"text": t, "status": m.get("status"), "id": m.get("id"),
+    return {"text": t, "status": m.get("status"), "id": m.get("id"), "created": str(m.get("created") or ""),
             "title": h1(t), "summary": m.get("summary") or "", "related": as_list(m.get("related")),
             "legacy": legacy, "frs": frs, "brs": brs, "acs": acs, "log": log}
 
 
 def parse_cr(path):
-    t = read(path)
-    m, legacy = doc_meta(t, path)
+    return parse_cr_text(read(path), path)
+
+
+def parse_cr_text(t, where=""):
+    m, legacy = doc_meta(t, where)
     affects = {}
     # 每项形如 "REQ-006 (FR-8, AC-8)"; 立项 CR 写 "REQ-009 (全文)" 则条目集为空.
     # 编号后允许跟 markdown 链接尾 "](...)" (旧表格写法), 再跟条目括号.
     for entry in as_list(m.get("affects")):
-        for mm in re.finditer(r"(REQ-\d{3,})(?:\]\([^)]*\))?\s*(?:\(([^)]*)\))?", str(entry)):
+        for mm in re.finditer(r"(REQ-%s)(?:\]\([^)]*\))?\s*(?:\(([^)]*)\))?" % DOC_ID, str(entry)):
             affects.setdefault(mm.group(1), set()).update(ITEM_REF_RE.findall(mm.group(2) or ""))
     batch = m.get("release")
     # `release:` 留空时解析器给的是空列表; 没填与留空一样算未定
     batch = str(batch).strip() if batch not in (None, False, "", []) and not isinstance(batch, list) else ""
     return {"text": t, "status": m.get("status"), "id": m.get("id"), "kind": m.get("kind") or "change",
             "title": h1(t), "summary": m.get("summary") or "", "affects": affects, "legacy": legacy,
-            "release": batch}
+            "release": batch, "created": str(m.get("created") or ""),
+            "baseline": [str(x) for x in as_list(m.get("baseline"))]}
 
 
 FINDING_ROW_RE = re.compile(r"^\|\s*([DSI]-\d+)\s*\|(.*)$", re.M)
@@ -385,11 +545,11 @@ def distilled(value):
 
 def lesson_ids(value):
     if isinstance(value, list):
-        return [x for x in value if isinstance(x, str) and re.fullmatch(r"L-\d+", x.strip())]
-    return re.findall(r"\bL-\d+\b", value if isinstance(value, str) else "")
+        return [x.strip() for x in value if isinstance(x, str) and re.fullmatch(r"L-%s" % ITEM_NUM, x.strip())]
+    return re.findall(r"\bL-%s\b" % ITEM_NUM, value if isinstance(value, str) else "")
 
 
-LESSON_ROW_RE = re.compile(r"^\|\s*(L-\d+)\s*\|", re.M)
+LESSON_ROW_RE = re.compile(r"^\|\s*(L-%s)\s*\|" % ITEM_NUM, re.M)
 
 
 def lessons_path(root):
@@ -427,9 +587,211 @@ def spec_steps(path):
     return total, pending
 
 
+
+# ---------- 条目原文与指纹 ----------
+# 一个 CR 挂的条目在它立好之后被别人改了 (两个 CR 改同一条 AC), git 不一定报冲突, 落实时就把
+# 别人的改动覆盖了. 所以立 CR 时给每条受影响的条目记原文指纹 (CR 头部 `baseline`), 之后
+# status / validate / 落实前重算比对. 指纹是脚本算的, 不靠人眼比 "现行" 那一列.
+
+ITEM_DEF_RE = re.compile(r"^\s*(?:[-*]\s+)?\*\*((?:FR|BR|AC|OQ)-%s)\*\*|^\|\s*(?:\*\*)?((?:FR|BR|AC|OQ)-%s)(?:\*\*)?\s*\|"
+                         % (ITEM_NUM, ITEM_NUM))
+NEW_ITEM_RE = re.compile(r"\b((?:FR|BR|AC|OQ)-%s)\s*\(新增" % ITEM_NUM)
+
+
+def req_body(text):
+    """变更记录之前的正文: 条目只在这里定义, 变更记录里提到的不算."""
+    return text.split("## 变更记录", 1)[0]
+
+
+def item_defs(text):
+    """正文里以列表项定义的条目 [(条目号, 行号)], 按出现顺序; 同号出现两次就是重号.
+
+    表格行不算定义: 规则表里一条 BR 常占连续几行 (每行一个条件), 状态机表的 BR 行与下面
+    的列表描述也是同一条 -- 它们是这条的原文 (进指纹), 不是重号.
+    """
+    out = []
+    for i, line in enumerate(req_body(text).splitlines(), 1):
+        m = ITEM_DEF_RE.match(line)
+        if m and m.group(1):
+            out.append((m.group(1), i))
+    return out
+
+
+def item_block(text, item):
+    """一条条目的原文 (空白归一); 找不到返回 None.
+
+    列表项: 从 `**AC-89**` 那行起, 连同缩进的续行; 表格里的 (BR 常见): 每一行带这个编号的行.
+    一条 BR 同时有表格行和列表描述时都算进来, 改了哪一处指纹都会变.
+    """
+    lines = req_body(text).splitlines()
+    parts = []
+    for i, line in enumerate(lines):
+        m = ITEM_DEF_RE.match(line)
+        if not m or (m.group(1) or m.group(2)) != item:
+            continue
+        block = [line]
+        if m.group(1):
+            for nxt in lines[i + 1:]:
+                if not nxt.strip() or not nxt[:1].isspace() or ITEM_DEF_RE.match(nxt):
+                    break
+                block.append(nxt)
+        parts.append(" ".join(" ".join(block).split()))
+    return " / ".join(parts) if parts else None
+
+
+def fingerprint(block):
+    import hashlib
+    return hashlib.sha1(block.encode("utf-8")).hexdigest()[:8]
+
+
+def find_req(root, rid):
+    for d in list_docs(root, "REQ"):
+        if d["id"] == rid:
+            return d
+    return None
+
+
+def set_fm_list(text, key, items):
+    """在 frontmatter 里写 (或替换) `key:` 列表块; 新键放在 affects 块之后."""
+    m = FRONTMATTER_RE.match(text)
+    if not m:
+        die("没有 frontmatter, 写不了 %s" % key)
+    lines = m.group(1).split("\n")
+    out, i, insert_at = [], 0, None
+    while i < len(lines):
+        line = lines[i]
+        km = FM_KEY_RE.match(line)
+        if km and km.group(1) == key:
+            i += 1
+            while i < len(lines) and lines[i].lstrip().startswith("- "):
+                i += 1
+            continue
+        out.append(line)
+        i += 1
+        if km and km.group(1) == "affects":
+            while i < len(lines) and lines[i].lstrip().startswith("- "):
+                out.append(lines[i]); i += 1
+            insert_at = len(out)
+    new = ["%s:" % key] + ["  - %s" % x for x in items]
+    if insert_at is None:
+        insert_at = len(out)
+    out[insert_at:insert_at] = new
+    head = text[:m.start(1)]
+    return head + "\n".join(out) + text[m.end(1):]
+
+
+def cr_items(root, info):
+    """CR 挂的 (REQ, 条目) 对, 拆成 (已有的, 新增的). 新增 = 变更表标了 "(新增" 或 REQ 里还没有."""
+    existing, new = [], []
+    marked = set(NEW_ITEM_RE.findall(info["text"]))
+    for rid, items in sorted(info["affects"].items()):
+        req = find_req(root, rid)
+        text = read(req["path"]) if req else ""
+        for it in sorted(items, key=id_sort_key):
+            if it in marked or item_block(text, it) is None:
+                new.append((rid, it))
+            else:
+                existing.append((rid, it))
+    return existing, new
+
+
+def parse_baseline(info):
+    """[(REQ, 条目, 指纹)]; 写错的行跳过."""
+    out = []
+    for line in info["baseline"]:
+        parts = line.split()
+        if len(parts) == 3:
+            out.append(tuple(parts))
+    return out
+
+
+def who_changed(root, req_path, item, since, exclude=None):
+    """谁改了这条: REQ 变更记录里 since 之后提到它的 CR; 找不到退回 git log.
+    返回 (说明, 是否只有 exclude 这个 CR 自己)."""
+    text = read(req_path)
+    log = text[text.rfind("## 变更记录"):] if "## 变更记录" in text else ""
+    hits = []
+    for line in log.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) >= 3 and re.match(r"\d{4}-\d{2}-\d{2}", cells[0]) and (not since or cells[0] >= since) \
+                and re.search(r"\b%s\b" % re.escape(item), line):
+            hits.append((cells[1], cells[0]))
+    if hits:
+        only_self = bool(exclude) and all(c == exclude for c, _ in hits)
+        return ", ".join("%s (%s)" % h for h in hits), only_self
+    out = _git_out(os.path.dirname(req_path), "log", "-1", "--format=%h %an %ad", "--date=short", "--",
+                   os.path.basename(req_path))
+    return (("git: " + out.strip()) if out and out.strip() else "(查不到, 看 REQ 的 git 历史)"), False
+
+
+def baseline_drift(root, info):
+    """[(REQ, 条目, 记的指纹, 现在的指纹或 None, 现状说明)]."""
+    out = []
+    for rid, it, fp in parse_baseline(info):
+        req = find_req(root, rid)
+        if not req:
+            out.append((rid, it, fp, None, "%s 不存在了" % rid))
+            continue
+        block = item_block(read(req["path"]), it)
+        if block is None:
+            out.append((rid, it, fp, None, "REQ 里没有这条了"))
+            continue
+        now = fingerprint(block)
+        if now != fp:
+            note = "已标删除" if "已删除" in block else "原文变了"
+            out.append((rid, it, fp, now, note))
+    return out
+
+
+def all_crs_with_remote(root):
+    """[(编号, 来源, parse 结果)]: 本机 cr/ 加各远端分支上的 cr/*.md, 同号本机优先."""
+    seen, out = set(), []
+    for d in list_docs(root, "CR"):
+        seen.add(d["id"])
+        out.append((d["id"], "本机", parse_cr(d["path"])))
+    for ref, rel in remote_files(root, "cr"):
+        m = ID_RE.match(os.path.basename(rel))
+        if not m:
+            continue
+        cid = "CR-%s%s" % (m.group(2) + "-" if m.group(2) else "", m.group(3))
+        if cid in seen:
+            continue
+        text = remote_text(root, ref, rel)
+        if text is None:
+            continue
+        seen.add(cid)
+        out.append((cid, ref.replace("refs/remotes/", ""), parse_cr_text(text, ref + ":" + rel)))
+    return out
+
+
+def overlaps(root, cr_id, info):
+    """还没 fixed / rejected、和本 CR 挂了同一批条目的其它 CR: [(编号, 来源, [REQ 条目...])]."""
+    mine = {(r, it) for r, its in info["affects"].items() for it in its}
+    out = []
+    for cid, src, other in all_crs_with_remote(root):
+        if cid == cr_id or other["status"] in ("fixed", "rejected"):
+            continue
+        both = sorted(mine & {(r, it) for r, its in other["affects"].items() for it in its})
+        if both:
+            out.append((cid, src, ["%s %s" % x for x in both]))
+    return out
+
+
 # ---------- 子命令 ----------
 
 SECRET_DIR = "_secret"
+
+
+def ensure_ignored(base, entry):
+    path = os.path.join(base, ".gitignore")
+    text = open(path, encoding="utf-8").read() if os.path.exists(path) else ""
+    if entry.strip("/") in [l.strip().strip("/") for l in text.splitlines()]:
+        return
+    with open(path, "a", encoding="utf-8") as f:
+        if text and not text.endswith("\n"):
+            f.write("\n")
+        f.write(entry + "\n")
+    print("已把 %s 加进 %s" % (entry, path))
 
 
 def ensure_secret_ignored(base):
@@ -648,6 +1010,14 @@ def cmd_init(args):
     for sub in ("req", "cr", "draft", "work", "release", os.path.join("release", "runbook")):
         os.makedirs(os.path.join(base, sub), exist_ok=True)
     ensure_secret_ignored(base)
+    ensure_ignored(base, LOCK_DIR + "/")
+    if load_team(base):
+        # 团队模式: INDEX 是纯生成物, 入库只会让每个 PR 都冲突; 成员的上线文件进收件箱
+        ensure_ignored(base, "INDEX.md")
+        os.makedirs(os.path.join(base, INBOX), exist_ok=True)
+        keep = os.path.join(base, INBOX, ".gitkeep")
+        if not os.path.exists(keep):
+            write(keep, "")
     ensure_secret_hook(base)
     write_index(base)
     print("完成. 目录:", base)
@@ -655,7 +1025,7 @@ def cmd_init(args):
 
 def cmd_next_id(args):
     root = need_root(args)
-    print(next_id(root, args.kind))
+    print(next_id(root, args.kind, load_team(root, need_author=True)))
 
 
 def check_slug(slug):
@@ -669,10 +1039,12 @@ def cmd_new_req(args):
     for d in list_docs(root, "REQ"):
         if d["slug"] == args.slug:
             die("同 slug 的 REQ 已存在: %s. 改行为请走 /create-cr, 只是订正请直接改它." % d["file"])
-    rid = next_id(root, "REQ")
-    path = os.path.join(root, "req", "%s-%s.md" % (rid, args.slug))
-    write(path, fill("req.md", {"ID": rid, "SLUG": args.slug, "DATE": today(),
-                                 "TITLE": args.title or args.slug}))
+    team = load_team(root, need_author=True)
+    with id_lock(root):
+        rid = next_id(root, "REQ", team)
+        path = os.path.join(root, "req", "%s-%s.md" % (rid, args.slug))
+        write(path, fill("req.md", {"ID": rid, "SLUG": args.slug, "DATE": today(),
+                                     "TITLE": args.title or args.slug}))
     draft_dir = os.path.join(root, "draft", args.slug)
     os.makedirs(draft_dir, exist_ok=True)
     print("已建 REQ:", path)
@@ -683,11 +1055,13 @@ def cmd_new_req(args):
 def cmd_new_cr(args):
     root = need_root(args)
     check_slug(args.slug)
-    cid = next_id(root, "CR")
-    path = os.path.join(root, "cr", "%s-%s.md" % (cid, args.slug))
+    team = load_team(root, need_author=True)
     tmpl = "cr-new.md" if args.new else "cr.md"
-    write(path, fill(tmpl, {"ID": cid, "SLUG": args.slug, "DATE": today(),
-                             "TITLE": args.title or args.slug}))
+    with id_lock(root):
+        cid = next_id(root, "CR", team)
+        path = os.path.join(root, "cr", "%s-%s.md" % (cid, args.slug))
+        write(path, fill(tmpl, {"ID": cid, "SLUG": args.slug, "DATE": today(),
+                                 "TITLE": args.title or args.slug}))
     target = os.path.join(root, "work", "%s-%s" % (cid, args.slug))
     old = os.path.join(root, "draft", args.slug)
     if os.path.isdir(old):
@@ -719,7 +1093,7 @@ def cmd_new_draft(args):
         if os.path.isdir(wk):
             # 这个 slug 已经立了 CR: 草稿直接进工作目录, 不再落 draft/
             for fn in os.listdir(wk):
-                if re.match(r"^CR-\d+-%s$" % re.escape(key), fn):
+                if re.match(r"^CR-%s-%s$" % (DOC_ID, re.escape(key)), fn):
                     d = os.path.join(wk, fn)
         d = d or os.path.join(root, "draft", key)
     topic = re.sub(r"[^a-z0-9-]+", "-", args.topic.lower()).strip("-") or "draft"
@@ -846,18 +1220,18 @@ def release_path(root, cr, batch):
     return os.path.join(root, "release", batch, "%s-%s.md" % (cr["id"], cr["slug"]))
 
 
-def write_release(root, cr, batch):
+def write_release(root, cr, batch, dest=None):
     """release: 项目有 PR 模板就整份复制过来 -- 骨架即模板, 实施时只往里填事实.
 
     不覆盖已有的: 那里面是一路攒下来的事实. 别处 (旧的顶层位置 / 别的批次) 已有同名文件时
     也不新建, 返回那一份让调用方提示迁移 -- 两份并存必漂移.
     """
     cr_id = cr["id"]
-    path = release_path(root, cr, batch)
+    path = dest or release_path(root, cr, batch)
     if os.path.exists(path):
         return path, "existing"
     fn = os.path.basename(path)
-    for b, relp in release_files(root, cr_id):
+    for b, relp in ([] if dest else release_files(root, cr_id)):
         if os.path.basename(relp) == fn:
             return os.path.join(root, relp), "elsewhere"
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -882,7 +1256,10 @@ def cmd_new_spec(args):
     cr = find_cr(root, args.cr)
     if not cr:
         die("没有这个 CR: %s" % args.cr)
-    batch = need_batch(root, cr, "建 spec 与上线产物")
+    team = load_team(root)
+    to_inbox = bool(team) and not team["is_owner"]
+    # 团队模式下不是上线负责人: 上线文件进入库的收件箱, 不要求先定批次 (批次由负责人定)
+    batch = None if to_inbox else need_batch(root, cr, "建 spec 与上线产物")
     d = cr_dir(root, args.cr)
     if not d:
         d = os.path.join(root, "work", "%s-%s" % (cr["id"], cr["slug"]))
@@ -894,7 +1271,11 @@ def cmd_new_spec(args):
                                   "BASE": git_head(os.path.dirname(os.path.dirname(root))),
                                   "TITLE": h1(read(cr["path"])) or cr["slug"]}))
     print("已建 spec:", path)
-    rpath, src = write_release(root, cr, batch)
+    dest = os.path.join(root, INBOX, "%s-%s.md" % (cr["id"], cr["slug"])) if to_inbox else None
+    rpath, src = write_release(root, cr, batch, dest)
+    if to_inbox:
+        print("团队模式: 上线文件建在收件箱 %s/ (入库, 只写变量名不写生产值), 由上线负责人 %s 并入"
+              % (INBOX, team["release_owner"] or "(未配置)"))
     if src == "existing":
         print("release 已存在, 未动:", rpath)
     elif src == "elsewhere":
@@ -915,14 +1296,22 @@ def cmd_new_seed(args):
     if args.name and not name:
         die("名字 %r 里没有可用的 ascii 字母或数字, 文件名会退回默认的那一个. "
             "换一个拉丁字母的短名 (backfill, fix-status), 中文写进文件头的说明" % args.name)
-    batch = need_batch(root, cr, "建手工 SQL")
-    path = seed_path(root, cr, batch, name)
+    team = load_team(root)
+    to_inbox = bool(team) and not team["is_owner"]
+    if to_inbox:
+        batch = INBOX
+        path = os.path.join(root, INBOX, "%s-%s.seed%s.sql" % (cr["id"], cr["slug"], "-" + name if name else ""))
+    else:
+        batch = need_batch(root, cr, "建手工 SQL")
+        path = seed_path(root, cr, batch, name)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if os.path.exists(path):
         die("已存在: %s" % path)
     write(path, fill("seed.sql", {"CR": cr["id"], "NAME": args.name or "回填 / 修复"}))
     print("已建手工 SQL:", path)
-    print("  与上线产物并排放在 release/%s/ 下: 跑它的人和读发布说明的是同一个人, 而 work/ 在" % batch)
+    if to_inbox:
+        print("  团队模式: 放在收件箱 %s/ 下, 由上线负责人并入他本机的 release/<批次>/" % INBOX)
+    print("  与上线产物并排放在 %s/ 下: 跑它的人和读发布说明的是同一个人, 而 work/ 在" % (batch if to_inbox else "release/" + batch))
     print("  提炼之后整个删掉 -- 这段 SQL 要活到它真的在每个环境跑过为止.")
     print("  这里只放跑完即弃的那类. 参考数据进迁移, 环境配置进项目的 seed 脚本 (归宿四类见 conventions).")
 
@@ -956,6 +1345,12 @@ def cmd_new_runbook(args):
     if not os.path.isdir(src):
         die("release/%s/ 不存在, 没有可写进手册的上线文件 -- 批次名对吗? 已有批次: %s"
             % (args.batch, ", ".join(release_batches(root)) or "(无)"))
+    if load_team(root) and not args.ignore_inbox:
+        pend = pending_inbox(root, args.batch)
+        if pend:
+            die("收件箱里这一批还有没并完的上线文件, 并完再写手册 (免得漏掉成员后补的迁移 / SQL):\n  "
+                + "\n  ".join("%s  %s" % (st, fn) for fn, st in pend)
+                + "\n  逐个 sdd.py release-import <CR>; 确认不要的加 --ignore-inbox")
     d = os.path.join(root, "release", "runbook", args.env, args.batch)
     for sub in ("sql", "scripts"):
         os.makedirs(os.path.join(d, sub), exist_ok=True)
@@ -970,6 +1365,237 @@ def cmd_new_runbook(args):
     print("release/%s/ 下 %d 个上线文件 (手册的来源, 逐份读):" % (args.batch, len(files)))
     for fn in files:
         print("  ", fn)
+
+
+# ---------- 团队模式的子命令 ----------
+
+def cmd_whoami(args):
+    root = need_root(args)
+    team = load_team(root)
+    if not team:
+        print("个人模式 (没有 %s). 编号照旧: 本机最大号 + 1." % os.path.join(root, TEAM_FILE))
+        return
+    print("团队模式: %s" % team["path"])
+    print("  我: %s%s" % (team["author"] or "(没配: git config --global sdd.author <名字>)",
+                         "" if not team["author"] or team["author"] in team["authors"] else "  (不在名册里!)"))
+    print("  名册: %s" % ", ".join(team["authors"]))
+    print("  上线负责人: %s%s" % (team["release_owner"] or "(没配)", "  (就是我)" if team["is_owner"] else ""))
+    print("  切换日期: %s" % (team["since"] or "(没配)"))
+
+
+def _req_or_die(root, rid):
+    req = find_req(root, rid)
+    if not req:
+        die("没有这个 REQ: %s" % rid)
+    return req
+
+
+def cmd_next_item(args):
+    """REQ 里下一个可用的条目号. 看本机 REQ, 远端分支上的同一份 REQ, 以及挂这份 REQ 的在途 CR
+    (本机加远端分支) -- 在途 CR 的变更表里已经写了新增号, 只是还没落实进 REQ."""
+    root = need_root(args)
+    team = load_team(root, need_author=True)
+    req = _req_or_die(root, args.req)
+    kind = args.kind
+    who = team["author"] if team else ""
+    pat = re.compile(r"\b%s-%s(\d+)\b" % (kind, re.escape(who) + "-" if who else ""))
+    texts = [read(req["path"])]
+    for ref, rel in remote_files(root, "req"):
+        if os.path.basename(rel) == req["file"]:
+            texts.append(remote_text(root, ref, rel) or "")
+    for cid, src, info in all_crs_with_remote(root):
+        if args.req in info["affects"]:
+            texts.append(info["text"])
+    nums = [int(n) for t in texts for n in pat.findall(t)]
+    start = (max(nums) + 1) if nums else 1
+    print(" ".join("%s-%s%d" % (kind, who + "-" if who else "", n) for n in range(start, start + args.count)))
+
+
+def cmd_pin(args):
+    root = need_root(args)
+    cr = find_cr(root, args.cr)
+    if not cr:
+        die("没有这个 CR: %s" % args.cr)
+    info = parse_cr(cr["path"])
+    existing, new = cr_items(root, info)
+    rows = []
+    for rid, it in existing:
+        rows.append("%s %s %s" % (rid, it, fingerprint(item_block(read(find_req(root, rid)["path"]), it))))
+    write(cr["path"], set_fm_list(read(cr["path"]), "baseline", rows))
+    print("%s: 记下 %d 条条目的原文指纹 (头部 baseline)" % (cr["id"], len(rows)))
+    for r in rows:
+        print("  ", r)
+    if new:
+        print("  新增条目不记 (还没有原文): %s" % ", ".join("%s %s" % x for x in new))
+    ov = overlaps(root, cr["id"], info)
+    if ov:
+        print("注意: 这些在途 CR 也挂了同样的条目, 先和对方对齐:")
+        for cid, src, items in ov:
+            print("  %s (%s): %s" % (cid, src, ", ".join(items)))
+
+
+def drift_lines(root, info):
+    out = []
+    for rid, it, old, now, note in baseline_drift(root, info):
+        req = find_req(root, rid)
+        who, only_self = who_changed(root, req["path"], it, info["created"], info.get("id")) if req else ("", False)
+        if only_self:
+            continue  # 本 CR 自己落实时改的, 不是别人的改动
+        out.append("%s %s %s (指纹 %s -> %s); 改动来自: %s" % (rid, it, note, old, now or "-", who))
+    return out
+
+
+def cmd_check(args):
+    root = need_root(args)
+    cr = find_cr(root, args.cr)
+    if not cr:
+        die("没有这个 CR: %s" % args.cr)
+    info = parse_cr(cr["path"])
+    if not parse_baseline(info):
+        print("%s 没有 baseline (头部没记原文指纹), 无从比对. 先跑: sdd.py pin %s" % (cr["id"], cr["id"]))
+        sys.exit(1 if args.strict else 0)
+    lines = drift_lines(root, info)
+    if not lines:
+        print("%s: %d 条受影响条目的原文与立 CR 时一致" % (cr["id"], len(parse_baseline(info))))
+        return
+    print("%s: %d 条条目在立 CR 之后被改过:" % (cr["id"], len(lines)))
+    for l in lines:
+        print("  " + l)
+    print("按 REQ 的新原文核对本 CR 变更表的 \"现行\" / \"变更后\", 改完再 sdd.py pin %s." % cr["id"])
+    print("改动若改变了本 CR 的结论, 先回到用户.")
+    if args.strict:
+        sys.exit(1)
+
+
+def cmd_overlaps(args):
+    root = need_root(args)
+    cr = find_cr(root, args.cr)
+    if not cr:
+        die("没有这个 CR: %s" % args.cr)
+    ov = overlaps(root, cr["id"], parse_cr(cr["path"]))
+    if not ov:
+        print("%s: 没有别的在途 CR 挂同样的条目" % cr["id"])
+        return
+    for cid, src, items in ov:
+        print("%s (%s): %s" % (cid, src, ", ".join(items)))
+
+
+# ---------- 上线文档收件箱 ----------
+# 团队模式下, 上线负责人 (release_owner) 的 release/ 只在他本机; 其他成员的上线事实与手工 SQL
+# 写进入库的 release-inbox/ (不分批次), 由负责人 release-import 并入本机 release/<批次>/.
+# 并入的记录 (原样副本) 只存在负责人本机的 release/<批次>/.imported/ 里, 收件箱文件不动.
+
+IMPORTED = ".imported"
+
+
+def inbox_files(root):
+    """[(文件名, CR dict 或 None)]."""
+    d = os.path.join(root, INBOX)
+    if not os.path.isdir(d):
+        return []
+    crs = list_docs(root, "CR")
+    out = []
+    for fn in sorted(os.listdir(d)):
+        if fn.startswith(".") or not os.path.isfile(os.path.join(d, fn)):
+            continue
+        owner = next((c for c in crs if fn.startswith((c["id"] + "-", c["id"] + "."))), None)
+        out.append((fn, owner))
+    return out
+
+
+def inbox_state(root, fn, batch):
+    """未并入 / 已并入 / 并入后又改了."""
+    if not batch:
+        return "未并入"
+    pristine = os.path.join(root, "release", batch, IMPORTED, fn)
+    if not os.path.isfile(pristine):
+        return "未并入"
+    return "已并入" if read(pristine) == read(os.path.join(root, INBOX, fn)) else "并入后又改了"
+
+
+def pending_inbox(root, batch):
+    """这一批里还没并完的收件箱文件: [(文件名, 状态)]."""
+    out = []
+    for fn, cr in inbox_files(root):
+        if cr and parse_cr(cr["path"])["release"] == batch:
+            st = inbox_state(root, fn, batch)
+            if st != "已并入":
+                out.append((fn, st))
+    return out
+
+
+def cmd_release_inbox(args):
+    root = need_root(args)
+    files = inbox_files(root)
+    if args.clean:
+        removed = 0
+        for fn, cr in files:
+            if cr and parse_cr(cr["path"])["release"] == args.clean and inbox_state(root, fn, args.clean) == "已并入":
+                os.remove(os.path.join(root, INBOX, fn))
+                print("已删:", os.path.join(INBOX, fn))
+                removed += 1
+        print("清掉 %d 份 (%s 已并入且没再改过的); 删除随下次提交推上去, 历史在 git 里" % (removed, args.clean))
+        return
+    if not files:
+        print("%s/ 是空的" % INBOX)
+        return
+    for fn, cr in files:
+        batch = parse_cr(cr["path"])["release"] if cr else ""
+        if args.batch and batch != args.batch:
+            continue
+        st = inbox_state(root, fn, batch) if cr else "找不到对应的 CR"
+        print("  %-12s %-10s %s" % (st, batch or "(批次未定)", fn))
+
+
+def _diff(a, b, name_a, name_b):
+    import difflib
+    return "".join(difflib.unified_diff(a.splitlines(True), b.splitlines(True), name_a, name_b))
+
+
+def cmd_release_import(args):
+    root = need_root(args)
+    team = load_team(root, need_author=True)
+    if not team:
+        die("个人模式没有收件箱")
+    if not team["is_owner"]:
+        die("只有上线负责人 (%s) 并入; 你是 %s" % (team["release_owner"] or "未配置", team["author"]))
+    cr = find_cr(root, args.cr)
+    if not cr:
+        die("没有这个 CR: %s" % args.cr)
+    mine = [fn for fn, c in inbox_files(root) if c and c["id"] == cr["id"]]
+    if not mine:
+        die("%s/ 里没有 %s 的文件" % (INBOX, cr["id"]))
+    batch = need_batch(root, cr, "并入上线文件")
+    bdir = os.path.join(root, "release", batch)
+    need_merge = []
+    for fn in mine:
+        src_text = read(os.path.join(root, INBOX, fn))
+        dest = os.path.join(bdir, fn)
+        pristine = os.path.join(bdir, IMPORTED, fn)
+        if not os.path.exists(dest):
+            mark = "-- " if fn.endswith(".sql") else "<!-- "
+            tail = "" if fn.endswith(".sql") else " -->"
+            write(dest, "%s并入自 %s/%s (%s, 指纹 %s); 之后对方再改, 用 release-import 看差异%s\n%s"
+                  % (mark, INBOX, fn, today(), fingerprint(src_text), tail, src_text))
+            write(pristine, src_text)
+            print("已并入: %s -> release/%s/%s" % (fn, batch, fn))
+            continue
+        old = read(pristine) if os.path.isfile(pristine) else ""
+        if old == src_text:
+            print("已是最新: %s" % fn)
+            continue
+        if args.merged:
+            write(pristine, src_text)
+            print("已记为合完: %s (原样副本更新到收件箱当前版本)" % fn)
+            continue
+        need_merge.append(fn)
+        print("== %s: 收件箱在上次并入之后又改了%s. 差异 (上次并入 -> 现在):"
+              % (fn, "" if old else " (本机这份不是并入来的, 对比的是空)"))
+        print(_diff(old, src_text, "上次并入/" + fn, INBOX + "/" + fn))
+    if need_merge:
+        print("本机 release/%s/ 下的这几份没有覆盖 (里面可能已有生产取值与执行记录). 把上面的差异合进去后跑:" % batch)
+        print("  sdd.py release-import %s --merged" % cr["id"])
+        sys.exit(1)
 
 
 # ---------- status ----------
@@ -1193,6 +1819,13 @@ def render_cr_status(root, cr, st=None):
         stray = [p for b, p in st["release_files"] if b != info["release"]]
         if stray:
             out.append("    不在 release/%s/ 下 (请迁移): %s" % (info["release"] or "<批次>", ", ".join(stray)))
+    if parse_baseline(info):
+        drift = drift_lines(root, info)
+        out.append("  条目原文: " + ("与立 CR 时一致 (%d 条)" % len(parse_baseline(info)) if not drift
+                                     else "%d 条在立 CR 之后被改过 (sdd.py check %s; 落实前必须处理)" % (len(drift), cr["id"])))
+        out += ["    " + l for l in drift]
+    elif load_team(root) and info["affects"] and st["status"] not in ("fixed", "rejected"):
+        out.append("  条目原文: 没有 baseline, 跑 sdd.py pin %s" % cr["id"])
     if st["seeds"]:
         # 上线要人手跑的那几段 SQL. 没跑完的是欠着的活, 得让翻 PROGRESS.md 的人一眼看见
         out.append("  手工 SQL: " + ", ".join(
@@ -1256,11 +1889,73 @@ def cmd_status(args):
 def cmd_validate(args):
     root = need_root(args)
     errors, warns = [], []
-    reqs = {d["id"]: (d, parse_req(d["path"])) for d in list_docs(root, "REQ")}
-    crs = {d["id"]: (d, parse_cr(d["path"])) for d in list_docs(root, "CR")}
+    team = load_team(root)
 
     def rel(p):
         return os.path.relpath(p, root)
+
+    # 同号文件: 下面按编号收进字典, 不先查就会静默只剩一个
+    for kind in ("REQ", "CR"):
+        by_id = {}
+        for d in list_docs(root, kind):
+            by_id.setdefault(d["id"], []).append(d["file"])
+        for did, files in sorted(by_id.items()):
+            if len(files) > 1:
+                errors.append("%s 有 %d 个文件同号: %s -- 留一个, 其余改号 (连同正文自引用)" % (did, len(files), ", ".join(files)))
+    reqs = {d["id"]: (d, parse_req(d["path"])) for d in list_docs(root, "REQ")}
+    crs = {d["id"]: (d, parse_cr(d["path"])) for d in list_docs(root, "CR")}
+
+    # REQ 内条目重号
+    for rid, (d, p) in reqs.items():
+        seen = {}
+        for it, line in item_defs(p["text"]):
+            seen.setdefault(it, []).append(line)
+        for it, lines in sorted(seen.items(), key=lambda kv: id_sort_key(kv[0])):
+            if len(lines) > 1:
+                errors.append("%s: %s 定义了 %d 次 (第 %s 行) -- 后加的那条改用下一个空号" % (
+                    rel(d["path"]), it, len(lines), ", ".join(map(str, lines))))
+    # 错题本同号
+    lp = lessons_path(root)
+    if os.path.isfile(lp):
+        cnt = {}
+        for lid in LESSON_ROW_RE.findall(read(lp)):
+            cnt[lid] = cnt.get(lid, 0) + 1
+        for lid, n in sorted(cnt.items()):
+            if n > 1:
+                errors.append("lessons.md: %s 出现 %d 行" % (lid, n))
+
+    if team:
+        names = set(team["authors"])
+        since = team["since"]
+        for kind, docs in (("REQ", reqs), ("CR", crs)):
+            for did, (d, p) in docs.items():
+                created = str(p.get("created") or doc_meta(read(d["path"]), d["path"])[0].get("created") or "")
+                if d["author"] and d["author"] not in names:
+                    errors.append("%s: 编号里的名字 %s 不在名册 (%s)" % (rel(d["path"]), d["author"], team["path"]))
+                if not d["author"] and since and created >= since:
+                    errors.append("%s: 创建于 %s (团队模式自 %s 起), 却是不带名字的老格式编号" % (rel(d["path"]), created, since))
+        for rid, (d, p) in reqs.items():
+            for it, line in item_defs(p["text"]):
+                parts = it.split("-")
+                if len(parts) == 3 and parts[1] not in names:
+                    errors.append("%s:%d: 条目 %s 的名字不在名册" % (rel(d["path"]), line, it))
+        for cid, (d, p) in crs.items():
+            if p["status"] in ("fixed", "rejected"):
+                continue
+            if p["affects"] and not p["baseline"] and (not since or (p["created"] or "") >= since):
+                warns.append("%s: 没有 baseline (受影响条目的原文指纹); 跑 sdd.py pin %s" % (rel(d["path"]), cid))
+            for line in drift_lines(root, p):
+                warns.append("%s: 条目在立 CR 之后被改过: %s" % (rel(d["path"]), line))
+        if team["is_owner"]:
+            for fn, cr in inbox_files(root):
+                if not cr:
+                    warns.append("%s/%s: 找不到对应的 CR" % (INBOX, fn))
+                    continue
+                batch = parse_cr(cr["path"])["release"]
+                st = inbox_state(root, fn, batch)
+                if st != "已并入":
+                    warns.append("%s/%s: %s%s -- sdd.py release-import %s" % (
+                        INBOX, fn, st, "" if batch else " (批次未定)", cr["id"]))
 
     # 头字段与状态
     for rid, (d, p) in reqs.items():
@@ -1283,7 +1978,7 @@ def cmd_validate(args):
                     errors.append("%s: %s 引用了不存在的 %s" % (rel(d["path"]), ac, s))
                 if s.startswith("BR-") and s not in p["brs"]:
                     errors.append("%s: %s 引用了不存在的 %s" % (rel(d["path"]), ac, s))
-        for fr in sorted(p["frs"], key=lambda x: int(x.split("-")[1])):
+        for fr in sorted(p["frs"], key=id_sort_key):
             if fr not in covered and "已删除" not in p["text"].split("**%s**" % fr, 1)[-1][:80]:
                 warns.append("%s: %s 没有任何 AC 标注它为来源" % (rel(d["path"]), fr))
         body = p["text"].split("## 变更记录", 1)[0]  # 变更记录里叙述 "移除了标注" 不算活标注
@@ -1377,7 +2072,8 @@ def cmd_validate(args):
 
     # INDEX 是否过期
     idx = os.path.join(root, "INDEX.md")
-    if os.path.exists(idx) and read(idx) != render_index(root):
+    # 团队模式下 INDEX 不入库, 本机随命令重生成, pull 之后过期是常态, 不报
+    if not team and os.path.exists(idx) and read(idx) != render_index(root):
         warns.append("INDEX.md 与实际不一致, 运行 `sdd.py index` 重生成")
 
     for kind in ("REQ", "CR"):
@@ -1401,15 +2097,22 @@ def cmd_validate(args):
 
 # ---------- index ----------
 
+def by_created(root, docs, parse):
+    """团队模式下不同人的序列之间没有先后, 按创建日期再按编号排; 个人模式照文件名."""
+    if not load_team(root):
+        return docs
+    return sorted(docs, key=lambda d: (str(parse(d["path"]).get("created") or ""), d["id"]))
+
+
 def render_index(root):
     lines = ["# 索引", "",
              "由 `sdd.py index` 生成, 不要手工编辑. 约定见 sdd skill 的 `references/conventions.md` (项目里不放副本).", "",
              "## 需求 (REQ)", "", "| 编号 | 标题 | 状态 | 摘要 |", "|---|---|---|---|"]
-    for d in list_docs(root, "REQ"):
+    for d in by_created(root, list_docs(root, "REQ"), parse_req):
         p = parse_req(d["path"])
         lines.append("| [%s](req/%s) | %s | %s | %s |" % (d["id"], d["file"], p["title"], p["status"], p["summary"]))
     lines += ["", "## 变更 (CR)", "", "| 编号 | 标题 | 影响需求 | 状态 | reviews (本机) | 摘要 |", "|---|---|---|---|---|---|"]
-    for d in list_docs(root, "CR"):
+    for d in by_created(root, list_docs(root, "CR"), parse_cr):
         p = parse_cr(d["path"])
         st = cr_state(root, d)
         lines.append("| [%s](cr/%s) | %s | %s | %s | %s | %s |" % (
@@ -1440,9 +2143,19 @@ def cmd_lessons(args):
             write(p, fill("lessons.md", {"DATE": today()}))
             print("已建:", p)
         return
-    ids = sorted(lesson_ids_in_file(root), key=lambda x: int(x.split("-")[1]))
+    ids = sorted(lesson_ids_in_file(root), key=id_sort_key)
     if args.next_id:
-        print("L-%d" % ((int(ids[-1].split("-")[1]) + 1) if ids else 1))
+        team = load_team(root, need_author=True)
+        if team:
+            me = team["author"]
+            texts = [read(p)] if os.path.isfile(p) else []
+            for ref in remote_refs(root):
+                texts.append(remote_text(root, ref, "lessons.md") or "")
+            nums = [int(n) for t in texts for n in re.findall(r"^\|\s*L-%s-(\d+)\s*\|" % me, t, re.M)]
+            print("L-%s-%d" % (me, (max(nums) + 1) if nums else 1))
+        else:
+            legacy = [int(x.split("-")[1]) for x in ids if x.count("-") == 1]
+            print("L-%d" % ((max(legacy) + 1) if legacy else 1))
         return
     if not os.path.isfile(p):
         print("没有错题本 (%s). 建一个: sdd.py lessons --init" % p)
@@ -1558,10 +2271,26 @@ def main():
     s = sub.add_parser("new-seed"); s.add_argument("cr"); s.add_argument("name", nargs="?")
     s.set_defaults(fn=cmd_new_seed)
     s = sub.add_parser("new-runbook"); s.add_argument("env", help="环境名, 例 ibnk-test")
-    s.add_argument("batch", help="上线批次, 例 sprint7"); s.set_defaults(fn=cmd_new_runbook)
+    s.add_argument("batch", help="上线批次, 例 sprint7")
+    s.add_argument("--ignore-inbox", action="store_true", help="团队模式: 收件箱有没并完的也照写手册")
+    s.set_defaults(fn=cmd_new_runbook)
     s = sub.add_parser("new-review"); s.add_argument("cr"); s.add_argument("stage", choices=STAGES)
     s.add_argument("--reviewer"); s.add_argument("--force", action="store_true"); s.set_defaults(fn=cmd_new_review)
     sub.add_parser("validate").set_defaults(fn=cmd_validate)
+    sub.add_parser("whoami").set_defaults(fn=cmd_whoami)
+    s = sub.add_parser("next-item"); s.add_argument("req"); s.add_argument("kind", choices=ITEM_KINDS)
+    s.add_argument("--count", type=int, default=1); s.set_defaults(fn=cmd_next_item)
+    s = sub.add_parser("pin"); s.add_argument("cr"); s.set_defaults(fn=cmd_pin)
+    s = sub.add_parser("check"); s.add_argument("cr"); s.add_argument("--strict", action="store_true",
+                                                                       help="有漂移就退出 1 (落实前用)")
+    s.set_defaults(fn=cmd_check)
+    s = sub.add_parser("overlaps"); s.add_argument("cr"); s.set_defaults(fn=cmd_overlaps)
+    s = sub.add_parser("release-inbox"); s.add_argument("batch", nargs="?")
+    s.add_argument("--clean", metavar="批次", help="删掉这一批已并入且没再改过的收件箱文件")
+    s.set_defaults(fn=cmd_release_inbox)
+    s = sub.add_parser("release-import"); s.add_argument("cr")
+    s.add_argument("--merged", action="store_true", help="差异已手工合进本机那份, 更新原样副本")
+    s.set_defaults(fn=cmd_release_import)
     sub.add_parser("index").set_defaults(fn=cmd_index)
     s = sub.add_parser("lessons"); s.add_argument("--init", action="store_true"); s.add_argument("--next-id", action="store_true"); s.set_defaults(fn=cmd_lessons)
     for _n in ("prune", "prune-reviews"):   # prune-reviews: 旧名, 保留
