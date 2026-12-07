@@ -192,7 +192,7 @@ review 是过程产物, 留着只会越积越多; 值得长期保存的是 "犯�
    模式 / 识别信号 / 规则 三段, 泛化到本 CR 之外, 不写具体函数名. 写法见 `../sdd/references/writing-guide.md`
    "错题本的一条". 一次性笔误不收.
 4. **与已有错题本比对**: 没有错题本先 `sdd.py lessons --init`; 已有同模式的行, 不加新行 -- 在 "来源" 追加
-   `CR-NNN I-x`, "次数" +1. 新模式用 `sdd.py lessons --next-id` 取编号追加一行.
+   `CR-NNN` (只记单号, 不记发现编号; 已在列就不重复加), "次数" +1. 新模式用 `sdd.py lessons --next-id` 取编号追加一行.
 5. **回填**: 每份 review 的 frontmatter 把 `distilled: false` 改成 `distilled: [L-3, L-4]`, 或者
    `distilled: "无可提炼: 理由"` (含 `": "` 必须加引号). CR 不动 -- 它是业务文档, 工程教训不进去;
    反查靠 lessons.md 的 "来源" 列 (grep `CR-NNN`).
